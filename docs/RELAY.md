@@ -27,11 +27,19 @@ test -f relay.py && echo 'Установщик ретранслятора най
 на **Москве**, под root, пример для исторического тестового порта 14443:
 
 ```bash
-python3 scripts/relay.py install \
-  --public-ip 62.113.42.137 --interface eth0 \
-  --listen-port 14443 \
-  --target-ip 83.171.225.80 --target-port 443 \
-  --adopt-test
+read -r -p 'Публичный IPv4 этого VPS: ' RELAY_PUBLIC_IP
+read -r -p 'Интерфейс с этим IPv4, например ens3: ' RELAY_INTERFACE
+read -r -p 'Входящий UDP-порт ретранслятора: ' RELAY_LISTEN_PORT
+read -r -p 'IPv4 иностранного VPN: ' VPN_TARGET_IP
+read -r -p 'UDP-порт иностранного VPN: ' VPN_TARGET_PORT
+
+python3 /root/relay.py install \
+  --public-ip "$RELAY_PUBLIC_IP" --interface "$RELAY_INTERFACE" \
+  --listen-port "$RELAY_LISTEN_PORT" \
+  --target-ip "$VPN_TARGET_IP" --target-port "$VPN_TARGET_PORT"
+
+python3 /usr/local/lib/aegis-relay/relay.py status
+systemctl is-active aegis-relay
 ```
 
 `--adopt-test` нужен для перехода с ручного теста из чата: после установки новых правил
