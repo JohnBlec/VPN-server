@@ -49,12 +49,6 @@ sudo docker compose version
 сначала проверьте его версию; удалять рабочую установку и данные не нужно.
 Источник: [Docker Engine on Ubuntu](https://docs.docker.com/engine/install/ubuntu/).
 
-Дальше используется root-сеанс, чтобы каталоги с ключами были доступны только root:
-
-```bash
-sudo -i
-install -d -m 700 /opt/aegis-vpn
-```
 
 ## 3. Скопировать этот каталог
 
@@ -70,7 +64,7 @@ cat /root/.ssh/id_ed25519.pub
 В root-сеансе VPS:
 
 ```bash
-git clone git@github.com:JohnBlec/VPN-server.git
+git clone https://github.com/JohnBlec/VPN-server.git
 ```
 
 Проект успешно перенесли.
@@ -98,7 +92,7 @@ UFW удалённо без правила для своего SSH-порта. D
 ## 5. Первоначальные настройки
 
 ```bash
-cd /opt/aegis-vpn
+cd VPN-server
 python3 scripts/setup.py --endpoint IP_ADDRESS_SERVER --port 443
 ```
 

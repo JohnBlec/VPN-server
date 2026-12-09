@@ -19,17 +19,7 @@
 VPN-server: обновление checkout сайта не доставляет этот файл. На **Москве**, под root:
 
 ```bash
-cd /root/VPN-server
-git status --short
-git pull --ff-only
-test -f scripts/relay.py && echo 'Установщик ретранслятора найден'
-```
-
-Используйте фактический путь checkout. Если файл ещё не опубликован в Git,
-скопируйте его с компьютера, выполнив **в PowerShell на компьютере**:
-
-```powershell
-scp "D:\VPN-server\scripts\relay.py" root@62.113.42.137:/root/VPN-server/scripts/relay.py
+test -f relay.py && echo 'Установщик ретранслятора найден'
 ```
 
 Получение файла ещё не устанавливает службу. После него выполните `install` ниже.
