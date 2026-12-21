@@ -8,7 +8,11 @@ RUN test "${#AWG_GO_COMMIT}" = 40 \
     && git checkout --detach FETCH_HEAD \
     && test "$(git rev-parse HEAD)" = "$AWG_GO_COMMIT"
 WORKDIR /src
-RUN CGO_ENABLED=0 go build -trimpath -o /out/amneziawg-go .
+COPY awg/relay_policy.patch /tmp/aegis-relay-policy.patch
+COPY awg/relay_policy.go awg/relay_policy_test.go /src/device/
+RUN git apply /tmp/aegis-relay-policy.patch \
+    && CGO_ENABLED=0 go test ./device -run '^TestAegis' \
+    && CGO_ENABLED=0 go build -trimpath -o /out/amneziawg-go .
 
 FROM debian:bookworm-slim AS tools-build
 ARG AWG_TOOLS_COMMIT

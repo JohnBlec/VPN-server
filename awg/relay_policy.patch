@@ -1,0 +1,137 @@
+diff --git a/device/device.go b/device/device.go
+index 781a899..69f1953 100644
+--- a/device/device.go
++++ b/device/device.go
+@@ -18,6 +18,7 @@ import (
+ )
+ 
+ type Device struct {
++	relaySources atomic.Pointer[relaySourcePolicy]
+ 	state struct {
+ 		// state holds the device's state. It is accessed atomically.
+ 		// Use the device.deviceState method to read it.
+diff --git a/device/noise-protocol.go b/device/noise-protocol.go
+index c49f412..f005783 100644
+--- a/device/noise-protocol.go
++++ b/device/noise-protocol.go
+@@ -250,6 +250,10 @@ func (device *Device) CreateMessageInitiation(peer *Peer) (*MessageInitiation, e
+ }
+ 
+ func (device *Device) ConsumeMessageInitiation(msg *MessageInitiation) *Peer {
++	return device.consumeMessageInitiation(msg, nil)
++}
++
++func (device *Device) consumeMessageInitiation(msg *MessageInitiation, allow func(*Peer) bool) *Peer {
+ 	var (
+ 		hash     [blake2s.Size]byte
+ 		chainKey [blake2s.Size]byte
+@@ -284,7 +288,7 @@ func (device *Device) ConsumeMessageInitiation(msg *MessageInitiation) *Peer {
+ 	// lookup peer
+ 
+ 	peer := device.LookupPeer(peerPK)
+-	if peer == nil || !peer.isRunning.Load() {
++	if peer == nil || !peer.isRunning.Load() || (allow != nil && !allow(peer)) {
+ 		return nil
+ 	}
+ 
+@@ -422,6 +426,10 @@ func (device *Device) CreateMessageResponse(peer *Peer) (*MessageResponse, error
+ }
+ 
+ func (device *Device) ConsumeMessageResponse(msg *MessageResponse) *Peer {
++	return device.consumeMessageResponse(msg, nil)
++}
++
++func (device *Device) consumeMessageResponse(msg *MessageResponse, allow func(*Peer) bool) *Peer {
+ 	if msg.Type != MessageResponseType {
+ 		return nil
+ 	}
+@@ -430,7 +438,7 @@ func (device *Device) ConsumeMessageResponse(msg *MessageResponse) *Peer {
+ 
+ 	lookup := device.indexTable.Lookup(msg.Receiver)
+ 	handshake := lookup.handshake
+-	if handshake == nil {
++	if handshake == nil || (allow != nil && !allow(lookup.peer)) {
+ 		return nil
+ 	}
+ 
+diff --git a/device/peer.go b/device/peer.go
+index 2bcb16c..6b1ff41 100644
+--- a/device/peer.go
++++ b/device/peer.go
+@@ -131,6 +131,10 @@ func (peer *Peer) SendBuffers(buffers [][]byte) error {
+ 		peer.endpoint.Unlock()
+ 		return errors.New("no known endpoint for peer")
+ 	}
++	if !peer.permitsRelayEndpoint(endpoint) {
++		peer.endpoint.Unlock()
++		return nil
++	}
+ 	if peer.endpoint.clearSrcOnTx {
+ 		endpoint.ClearSrc()
+ 		peer.endpoint.clearSrcOnTx = false
+@@ -281,6 +285,9 @@ func (peer *Peer) Stop() {
+ }
+ 
+ func (peer *Peer) SetEndpointFromPacket(endpoint conn.Endpoint) {
++	if !peer.permitsRelayEndpoint(endpoint) {
++		return
++	}
+ 	peer.endpoint.Lock()
+ 	defer peer.endpoint.Unlock()
+ 	if peer.endpoint.disableRoaming {
+diff --git a/device/receive.go b/device/receive.go
+index d1901f8..25008b3 100644
+--- a/device/receive.go
++++ b/device/receive.go
+@@ -408,7 +408,9 @@ func (device *Device) RoutineHandshake(id int) {
+ 			msg.Type = elem.msgType
+ 
+ 			// consume initiation
+-			peer := device.ConsumeMessageInitiation(&msg)
++			peer := device.consumeMessageInitiation(&msg, func(peer *Peer) bool {
++				return peer.permitsRelayEndpoint(elem.endpoint)
++			})
+ 			if peer == nil {
+ 				device.log.Verbosef("Received invalid initiation message from %s", elem.endpoint.DstToString())
+ 				goto skip
+@@ -444,7 +446,9 @@ func (device *Device) RoutineHandshake(id int) {
+ 
+ 			// consume response
+ 
+-			peer := device.ConsumeMessageResponse(&msg)
++			peer := device.consumeMessageResponse(&msg, func(peer *Peer) bool {
++				return peer.permitsRelayEndpoint(elem.endpoint)
++			})
+ 			if peer == nil {
+ 				device.log.Verbosef("Received invalid response message from %s", elem.endpoint.DstToString())
+ 				goto skip
+@@ -503,6 +507,10 @@ func (peer *Peer) RoutineSequentialReceiver(maxBatchSize int) {
+ 				continue
+ 			}
+ 
++			if !peer.permitsRelayEndpoint(elem.endpoint) {
++				continue
++			}
++
+ 			if !elem.keypair.replayFilter.ValidateCounter(elem.counter, RejectAfterMessages) {
+ 				continue
+ 			}
+diff --git a/device/uapi.go b/device/uapi.go
+index 4fc162e..369089f 100644
+--- a/device/uapi.go
++++ b/device/uapi.go
+@@ -304,6 +304,14 @@ func (device *Device) IpcSetOperation(r io.Reader) (err error) {
+ 
+ func (device *Device) handleDeviceLine(ipcDev *ipcSetDevice, key, value string) error {
+ 	switch key {
++	case "aegis_relay_policy":
++		if value != "reload" {
++			return ipcErrorf(ipc.IpcErrorInvalid, "invalid relay policy command")
++		}
++		if err := device.reloadRelaySourcePolicy(); err != nil {
++			return ipcErrorf(ipc.IpcErrorIO, "failed to reload relay policy: %w", err)
++		}
++
+ 	case "private_key":
+ 		var sk NoisePrivateKey
+ 		err := sk.FromMaybeZeroHex(value)

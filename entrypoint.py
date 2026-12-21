@@ -2,12 +2,26 @@
 import os
 from pathlib import Path
 import signal
+import socket
 import subprocess
 import threading
 import time
 
 from cryptography.fernet import Fernet
-from agent import Manager, INTERFACE, IPV6_NETWORK, command, load_settings, make_server
+from agent import Manager, INTERFACE, IPV6_NETWORK, RELAY_POLICY_FILENAME, command, load_settings, make_server
+
+
+AWG_SOCKET = Path(f'/var/run/amneziawg/{INTERFACE}.sock')
+
+
+def reload_relay_policy():
+    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as control:
+        control.settimeout(5)
+        control.connect(str(AWG_SOCKET))
+        control.sendall(b'set=1\naegis_relay_policy=reload\n\n')
+        with control.makefile('rb') as response:
+            if response.readline(128) != b'errno=0\n' or response.readline(128) != b'\n':
+                raise RuntimeError('AmneziaWG rejected relay source policy')
 
 
 def configure_network(settings):
@@ -38,7 +52,7 @@ def main():
     settings = load_settings()
     cipher = Fernet(Path(os.environ['CLIENT_KEY_FILE']).read_bytes().strip())
     token = Path(os.environ['AGENT_TOKEN_FILE']).read_text().strip()
-    manager = Manager('/var/lib/aegis-vpn', cipher, settings)
+    manager = Manager('/var/lib/aegis-vpn', cipher, settings, relay_policy_loader=reload_relay_policy)
     manager.initialize()
     try:
         manager.enable_traffic()
@@ -48,13 +62,16 @@ def main():
     stopping = threading.Event()
     for sig in (signal.SIGTERM, signal.SIGINT):
         signal.signal(sig, lambda *_: stopping.set())
-    process = subprocess.Popen(['amneziawg-go', '-f', INTERFACE], env={**os.environ, 'LOG_LEVEL': 'error'})
+    process = subprocess.Popen(['amneziawg-go', '-f', INTERFACE], env={
+        **os.environ, 'LOG_LEVEL': 'error',
+        'AEGIS_RELAY_POLICY_FILE': str(manager.runtime / RELAY_POLICY_FILENAME),
+    })
     server = None
     try:
         for _ in range(100):
             if process.poll() is not None:
                 raise RuntimeError('AmneziaWG process exited during startup')
-            if Path(f'/var/run/amneziawg/{INTERFACE}.sock').exists():
+            if AWG_SOCKET.exists():
                 break
             time.sleep(0.1)
         else:

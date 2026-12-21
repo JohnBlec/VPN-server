@@ -25,6 +25,7 @@ from cryptography.fernet import Fernet
 
 INTERFACE = 'awg0'
 INTERNAL_PORT = 51820
+RELAY_POLICY_FILENAME = 'aegis-relay-policy.json'
 IPV6_NETWORK = ipaddress.ip_network('fd42:77:77::/64')
 PEER_ID = re.compile(r'^[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}$')
 
@@ -63,6 +64,25 @@ def atomic_write(path, data):
             os.unlink(temp)
 
 
+def validate_relay_sources(value):
+    if value is None:
+        return None
+    try:
+        if not isinstance(value, list) or len(value) > 128:
+            raise ValueError()
+        addresses = set()
+        for item in value:
+            if not isinstance(item, str):
+                raise ValueError()
+            address = ipaddress.IPv4Address(item)
+            if not address.is_global or address.is_multicast:
+                raise ValueError()
+            addresses.add(str(address))
+        return sorted(addresses)
+    except ValueError:
+        raise APIError(400, 'relay_sources must be null or a list of public relay IPv4 addresses') from None
+
+
 def load_settings(environ=os.environ):
     endpoint = environ.get('VPN_ENDPOINT', '')
     if not re.fullmatch(r'[a-zA-Z0-9](?:[a-zA-Z0-9.-]{0,251}[a-zA-Z0-9])?', endpoint):
@@ -87,7 +107,7 @@ def load_settings(environ=os.environ):
 
 
 class Manager:
-    def __init__(self, directory, cipher, settings, runner=command, runtime='/run'):
+    def __init__(self, directory, cipher, settings, runner=command, runtime='/run', relay_policy_loader=None):
         self.directory = Path(directory)
         self.path = self.directory / 'state.json'
         self.runtime = Path(runtime)
@@ -96,6 +116,8 @@ class Manager:
         self.runner = runner
         self.lock = threading.RLock()
         self.applied_revision = -1
+        self.relay_policy_loader = relay_policy_loader
+        self.applied_relay_sources = None
         self.traffic = None
         self.traffic_error = ''
         self.traffic_epoch = str(uuid.uuid4())
@@ -158,13 +180,14 @@ class Manager:
             self.save()
         else:
             self.state = json.loads(self.path.read_text(encoding='utf-8'))
-        if self.state.get('schema') != 1:
+        if self.state.get('schema') not in (1, 2):
             raise RuntimeError('Unsupported state schema; use a compatible image')
         if self.state['subnet'] != self.settings['subnet']:
             raise RuntimeError('VPN_SUBNET differs from persistent state; revert .env or plan a migration')
         for peer in self.state['peers'].values():
             self.decrypt(peer['private_encrypted'])
             self.decrypt(peer['psk_encrypted'])
+            validate_relay_sources(peer.get('relay_sources'))
         if not marker.exists():
             atomic_write(marker, '1\n')
 
@@ -193,8 +216,13 @@ class Manager:
         with self.lock:
             config = self.runtime / 'aegis-server.conf'
             atomic_write(config, self.server_config())
+            sources = {peer['public_key']: peer['relay_sources'] for peer in self.state['peers'].values()
+                       if peer.get('relay_sources') is not None}
             try:
+                # Retain earlier restrictions until syncconf has removed deleted peers.
+                self.load_relay_sources({**(self.applied_relay_sources or {}), **sources})
                 self.runner('awg', 'syncconf', INTERFACE, str(config))
+                self.load_relay_sources(sources)
                 self.applied_revision = self.state['revision']
             except (RuntimeError, OSError, subprocess.TimeoutExpired):
                 self.applied_revision = -1
@@ -207,6 +235,21 @@ class Manager:
                 except Exception:
                     self.traffic_error = 'Traffic counter reset could not be saved.'
 
+    def load_relay_sources(self, sources):
+        if self.relay_policy_loader is None:
+            if sources:
+                raise RuntimeError('The relay source policy is unavailable')
+            return
+        if self.applied_relay_sources == sources:
+            return
+        atomic_write(self.runtime / RELAY_POLICY_FILENAME, json.dumps(sources) + '\n')
+        self.relay_policy_loader()
+        self.applied_relay_sources = sources
+
+    @property
+    def relay_source_policy_supported(self):
+        return self.applied_relay_sources is not None
+
     def ready(self):
         with self.lock:
             try:
@@ -216,7 +259,8 @@ class Manager:
                 return False
 
     def public_peer(self, peer):
-        return {key: peer[key] for key in ('id', 'name', 'public_key', 'address', 'ipv6', 'enabled', 'created_at')}
+        return {**{key: peer[key] for key in ('id', 'name', 'public_key', 'address', 'ipv6', 'enabled', 'created_at')},
+                'relay_sources': peer.get('relay_sources')}
 
     def get_peer(self, peer_id):
         if not PEER_ID.fullmatch(peer_id):
@@ -229,13 +273,16 @@ class Manager:
         if not PEER_ID.fullmatch(peer_id):
             raise APIError(400, 'Use a stable ID of 1-64 ASCII letters, digits, underscores or hyphens')
         name = data.get('name', peer_id)
-        if set(data) - {'name'} or not isinstance(name, str) or not 1 <= len(name) <= 80 or not name.isprintable():
+        if set(data) - {'name', 'relay_sources'} or not isinstance(name, str) or not 1 <= len(name) <= 80 or not name.isprintable():
             raise APIError(400, 'Only a printable name (1-80 characters) is accepted')
+        sources = validate_relay_sources(data.get('relay_sources'))
         with self.lock:
             if peer_id in self.state['peers']:
                 peer = self.get_peer(peer_id)
                 if peer['name'] != name:
                     raise APIError(409, 'Peer ID already exists with a different name')
+                if 'relay_sources' in data:
+                    return self.set_enabled(peer_id, {'enabled': peer['enabled'], 'relay_sources': sources})
                 self.apply()
                 return self.public_peer(peer)
             network = ipaddress.ip_network(self.state['subnet'])
@@ -253,19 +300,30 @@ class Manager:
                 'created_at': datetime.now(timezone.utc).isoformat(),
             }
             self.state['peers'][peer_id] = peer
+            if sources is not None:
+                peer['relay_sources'] = sources
+                self.state['schema'] = 2
             self.state['revision'] += 1
             self.save()
             self.apply()
             return self.public_peer(peer)
 
     def set_enabled(self, peer_id, data):
-        if set(data) != {'enabled'} or type(data['enabled']) is not bool:
+        if set(data) - {'enabled', 'relay_sources'} or type(data.get('enabled')) is not bool:
             raise APIError(400, 'Expected {"enabled": true|false}')
         with self.lock:
             peer = self.get_peer(peer_id)
-            if peer['enabled'] != data['enabled']:
-                self.sample_traffic()
+            sources = (validate_relay_sources(data['relay_sources']) if 'relay_sources' in data
+                       else peer.get('relay_sources'))
+            if peer['enabled'] != data['enabled'] or peer.get('relay_sources') != sources:
+                if peer['enabled'] != data['enabled']:
+                    self.sample_traffic()
                 peer['enabled'] = data['enabled']
+                if sources is not None:
+                    peer['relay_sources'] = sources
+                    self.state['schema'] = 2
+                else:
+                    peer.pop('relay_sources', None)
                 self.state['revision'] += 1
                 self.save()
             self.apply()
@@ -358,6 +416,7 @@ class Handler(BaseHTTPRequestHandler):
                     return
                 if self.command == 'GET' and self.path == '/v1/peers':
                     self.respond(200, {'peers': [manager.public_peer(p) for p in manager.state['peers'].values()],
+                                       'relay_source_policy': manager.relay_source_policy_supported,
                                        'revision': manager.state['revision'], 'applied_revision': manager.applied_revision})
                     return
                 match = re.fullmatch(r'/v1/peers/([a-zA-Z0-9_-]{1,64})(/config)?', self.path)

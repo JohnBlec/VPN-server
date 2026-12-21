@@ -103,6 +103,33 @@ class ControllerTests(unittest.TestCase):
         self.assertIn(peer['public_key'], self.runner.config)
         self.assertEqual(profile, self.manager.config('phone'))
 
+    def test_relay_policy_applies_without_changing_the_profile_and_survives_restart(self):
+        peer = self.manager.create('phone', {})
+        profile = self.manager.config('phone')
+        policies = []
+
+        def reload():
+            path = self.root / agent.RELAY_POLICY_FILENAME
+            policies.append(json.loads(path.read_text(encoding='utf-8')))
+
+        self.manager.relay_policy_loader = reload
+        self.manager.set_enabled('phone', {'enabled': True, 'relay_sources': ['8.8.8.8']})
+        self.assertEqual({peer['public_key']: ['8.8.8.8']}, policies[-1])
+        self.assertEqual(2, self.manager.state['schema'])
+        self.assertEqual(profile, self.manager.config('phone'))
+        restarted = self.new_manager()
+        restarted.relay_policy_loader = reload
+        restarted.initialize()
+        restarted.apply()
+        self.assertTrue(restarted.relay_source_policy_supported)
+        self.assertEqual({peer['public_key']: ['8.8.8.8']}, policies[-1])
+        self.assertEqual(profile, restarted.config('phone'))
+        restarted.set_enabled('phone', {'enabled': True, 'relay_sources': []})
+        self.assertEqual({peer['public_key']: []}, policies[-1])
+        restarted.set_enabled('phone', {'enabled': True, 'relay_sources': None})
+        self.assertEqual({}, policies[-1])
+        self.assertEqual(profile, restarted.config('phone'))
+
     def test_delete_is_idempotent_and_removes_live_key(self):
         peer = self.manager.create('phone', {})
         self.manager.delete('phone')
